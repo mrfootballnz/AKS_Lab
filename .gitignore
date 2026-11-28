@@ -1,0 +1,19 @@
+# Secrets and credentials
+*.pem
+*.key
+*.pfx
+.env
+*secret*.yaml
+kubeconfig
+*.kubeconfig
+.azure/
+
+# Terraform (if used)
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+
+# Misc
+.DS_Store
+node_modules/
