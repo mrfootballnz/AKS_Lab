@@ -1,0 +1,231 @@
+# AKS_Foundation Command
+# Week 1, Part 0 Prerequisite
+az login
+az account set --subscription "TSG NZ Test"
+$env:ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+# installs kubectl and kubelogin (needed for Entra ID auth)
+az aks install-cli
+
+# Install tools if you don't have them (check IDs with: winget search <name>)
+winget install -e --id Hashicorp.Terraform
+winget install -e --id Kubernetes.kubectl
+winget install -e --id Microsoft.Azure.Kubelogin
+# Close and reopen the VS Code terminal so PATH refreshes
+
+# Part 1: Remote state and provider registration (30 min)
+1. Register resource providers. AzureRM 5.0 won’t do this for you, and this is the first error you’d otherwise hit.
+$providers = @(
+  "Microsoft.ContainerService", "Microsoft.ContainerRegistry",
+  "Microsoft.OperationalInsights", "Microsoft.OperationsManagement",
+  "Microsoft.Insights", "Microsoft.Network", "Microsoft.Compute",
+  "Microsoft.Storage", "Microsoft.ManagedIdentity"
+)
+foreach ($p in $providers) { az provider register --namespace $p }
+
+# Check that they all say Registered (can take a few minutes)
+foreach ($p in $providers) {
+  "{0,-35} {1}" -f $p, (az provider show -n $p --query registrationState -o tsv)
+}
+
+2. Check versions and quota before choosing sizes:
+az aks get-versions --location australiaeast -o table
+az vm list-usage --location australiaeast -o table | Select-String -Pattern "DSv5|Total Regional"
+
+3. Create the state backend (one-off, via CLI). It uses Entra auth instead of storage keys, which is the habit you want for Week 2.
+$LOC         = "australiaeast"
+$TFSTATE_RG  = "rg-ds-md"
+$TFSTATE_SA  = "sttfstate$(Get-Random -Minimum 10000 -Maximum 99999)$(Get-Random -Minimum 10000 -Maximum 99999)"
+
+az group create -n $TFSTATE_RG -l $LOC
+
+az storage account create -n $TFSTATE_SA -g $TFSTATE_RG -l $LOC `
+  --sku Standard_LRS --min-tls-version TLS1_2 `
+  --allow-blob-public-access false --allow-shared-key-access false
+
+az storage container create -n tfstate --account-name $TFSTATE_SA --auth-mode login
+
+$myId = az ad signed-in-user show --query id -o tsv
+$saId = az storage account show -n $TFSTATE_SA -g $TFSTATE_RG --query id -o tsv
+az role assignment create --assignee $myId --role "Storage Blob Data Contributor" --scope $saId
+
+$TFSTATE_SA    # note this name sttfstate3285728076
+
+# Part 2
+Repo Structure
+aks-payments-lab/
+├─ infra/
+│  ├─ providers.tf
+│  ├─ variables.tf
+│  ├─ main.tf
+│  └─ outputs.tf
+├─ k8s/week1/
+└─ .gitignore        (add: .terraform/, *.tfstate*, *.tfvars)
+
+4. terraform apply, then az aks get-credentials and kubectl get nodes
+
+Outputs:
+
+acr_login_server = "acrpayk8svlkip.azurecr.io"
+acr_name = "acrpayk8svlkip"
+aks_name = "aks-payk8s-dev"
+oidc_issuer_url = "https://australiaeast.oic.prod-aks.azure.com/d42c65c8-a657-40e0-8663-3750c6042f04/e53a99f4-8181-4994-8e54-bef94c083862/"
+resource_group = "rg-payk8s-dev"
+
+$RG                      = "rg-payk8s-dev"
+$AKS                     = "aks-payk8s-dev"
+$ACR                     = "acrpayk8svlkip"
+$env:ACR_LOGIN_SERVER    = "acrpayk8svlkip.azurecr.io"
+
+# Check az aks healthy status
+az aks show -g $RG -n $AKS `
+  --query "{state:provisioningState, power:powerState.code, version:kubernetesVersion, aad:aadProfile.enableAzureRbac}" -o table
+  
+# Get credentials and enable Entra login
+az aks get-credentials -g $RG -n $AKS --overwrite-existing
+kubelogin convert-kubeconfig -l azurecli						# rewrites your kubeconfig so kubectl reuses your az login session instead of prompting for a device code each time
+
+# verify cluster
+kubectl config current-context									# return aks cluster name
+kubectl get nodes -o wide -L agentpool							# return pool name, status, roles, age, version, internal-ip, external-ip, os-image, kernel-version, container-runtime, agentpool
+kubectl get pods -A
+
+# Prove the ACR pull path
+$acrId      = az acr show -n $ACR --query id -o tsv
+$kubeletId  = az aks show -g $RG -n $AKS --query identityProfile.kubeletidentity.objectId -o tsv
+az role assignment list --assignee $kubeletId --scope $acrId --query "[].roleDefinitionName" -o tsv
+															    # This should print AcrPull
+# Import test images into your registry
+az acr import -n $ACR --source docker.io/library/nginx:1.27 --image nginx:1.27
+az acr import -n $ACR --source docker.io/library/nginx:1.28 --image nginx:1.28
+az acr repository show-tags -n $ACR --repository nginx -o table		
+
+# Quick smoke test
+kubectl create namespace smoke
+kubectl -n smoke run nginx-test --image="$env:ACR_LOGIN_SERVER/nginx:1.27" --port=80
+kubectl -n smoke get pod nginx-test -o wide -w     # Ctrl+C once Running
+kubectl -n smoke delete namespace smoke	
+
+Part 4: Core Kubernetes hands-on 
+# reaload session variables
+$env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+$RG                      = terraform output -raw resource_group
+$AKS                     = terraform output -raw aks_name
+$ACR                     = terraform output -raw acr_name
+$env:ACR_LOGIN_SERVER    = terraform output -raw acr_login_server
+
+kubectl get nodes -L agentpool          # sanity check: 2 nodes Ready
+az acr repository show-tags -n $ACR --repository nginx -o table   # expect 1.27 and 1.28
+
+.\Apply-Yaml.ps1 .\k8s\week1\web.yaml
+kubectl -n lab get deploy,rs,pods,svc -o wide
+
+Cluster
+├─ Agent pool "system"  (tainted: CriticalAddonsOnly)
+│   └─ Node aks-system-xxxx
+│        └─ pods: coredns, cilium, metrics-server   (namespace: kube-system)
+│
+└─ Agent pool "user"    (autoscaled, 1 to 3 nodes)
+    └─ Node aks-user-xxxx
+         ├─ pods: web-abc, web-def                  (namespace: lab)
+         └─ pods: ama-logs, kube-proxy…             (namespace: kube-system)
+		 
+# A namespace can have pods on many nodes, and a node can run pods from many namespaces.		 
+# Agent pools (Azure's view, not Kubernetes')
+az aks nodepool list -g $RG --cluster-name $AKS -o table
+
+# Nodes with their pool
+kubectl get nodes -L agentpool
+
+# Namespaces
+kubectl get namespaces
+
+# Pods: namespace, pod, node, status (one row per pod)
+kubectl get pods -A -o custom-columns="NAMESPACE:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,STATUS:.status.phase"
+
+# Only your lab namespace, with the node each pod landed on
+kubectl -n lab get pods -o wide
+
+# Test the Service from inside the cluster:
+kubectl -n lab run curl --rm -it --image=curlimages/curl --restart=Never -- curl -s http://web
+
+# Look at the YAML Kubernetes actually stores, and try a dry run to learn the format:
+kubectl -n lab get deploy web -o yaml | Select-Object -First 40
+kubectl create deployment demo --image=nginx --replicas=2 --dry-run=client -o yaml	
+
+# Open a second terminal (split icon in VS Code) and run the watcher there:
+# Terminal 2
+kubectl -n lab get pods -w
+
+# in terminal 1:
+# Kill pods and watch them come back
+kubectl -n lab delete pod -l app=web --wait=false
+
+# Scale up and down
+kubectl -n lab scale deploy web --replicas=5
+kubectl -n lab scale deploy web --replicas=2
+
+# Cordon the user node. Cordoning tells the scheduler not to place new pods on it:
+$userNode = kubectl get nodes -l agentpool=user -o jsonpath='{.items[0].metadata.name}'
+$userNode
+
+kubectl cordon $userNode
+kubectl -n lab delete pod -l app=web
+kubectl -n lab get pods                    # replacements go Pending
+kubectl -n lab describe pod -l app=web | Select-String -Pattern "FailedScheduling|Insufficient|unschedulable"	
+
+What to expect: the new pods have nowhere to go (the system node is tainted, the user node is cordoned). Because the user pool has the autoscaler enabled, AKS should add a node after a few minutes and the pods will then schedule. Watch for it:
+kubectl get nodes -L agentpool -w
+
+Then clean up:
+kubectl uncordon $userNode	
+
+Exercise 3: Rolling update and rollback (20 min)
+# Good update to 1.28
+kubectl -n lab set image deploy/web nginx="$env:ACR_LOGIN_SERVER/nginx:1.28"
+kubectl -n lab rollout status deploy/web
+kubectl -n lab get rs                      # old and new ReplicaSets
+
+# Bad update: the image doesn't exist
+kubectl -n lab set image deploy/web nginx="$env:ACR_LOGIN_SERVER/nginx:doesnotexist"
+kubectl -n lab rollout status deploy/web --timeout=60s
+kubectl -n lab get pods	
+
+# Find the failure reason:
+$bad = kubectl -n lab get pods -l app=web -o jsonpath='{.items[?(@.status.containerStatuses[0].state.waiting)].metadata.name}'
+kubectl -n lab describe pod $bad | Select-Object -Last 12
+
+#Roll back:
+kubectl -n lab rollout history deploy/web
+kubectl -n lab rollout undo deploy/web
+kubectl -n lab rollout status deploy/web
+kubectl -n lab get deploy web -o jsonpath='{.spec.template.spec.containers[0].image}'
+
+Observe: during the bad rollout, the two healthy pods kept serving traffic. That comes from maxUnavailable: 0 plus the readiness probe: Kubernetes won't remove an old pod until a new one is Ready. The failed pod shows ErrImagePull or ImagePullBackOff with a "not found" message from your ACR.
+
+Always quote the image value. The double quotes make PowerShell expand $env:ACR_LOGIN_SERVER inside the string.
+
+Exercise 4: Public exposure and Secrets (15 min)
+kubectl -n lab expose deploy web --name web-lb --type=LoadBalancer --port=80
+kubectl -n lab get svc web-lb -w           # Ctrl+C once EXTERNAL-IP is assigned
+
+# test it
+$ip = kubectl -n lab get svc web-lb -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+curl.exe http://$ip
+# or: (Invoke-WebRequest "http://$ip").StatusCode
+
+# Remove the public endpoint so it doesn't sit open:
+kubectl -n lab delete svc web-lb
+
+# Exercise 5: Look at what you built (10 min)
+kubectl top nodes
+kubectl -n lab top pods
+kubectl get events -A --sort-by=.lastTimestamp | Select-Object -Last 20
+
+#Reset and checkpoint
+#To rerun any exercise from scratch:
+kubectl delete namespace lab
+Apply-Yaml ..\k8s\week1\web.yaml
+
+# Cost reminder: when you're done for the session, run terraform destroy from infra, or pause the cluster with az aks stop -g $RG -n $AKS (and az aks start later).
+							
