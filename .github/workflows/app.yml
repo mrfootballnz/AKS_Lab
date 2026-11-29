@@ -1,0 +1,105 @@
+name: app
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - "k8s/payments-api/**"
+      - ".github/workflows/app.yml"
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "k8s/payments-api/**"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  IMAGE_REPO: payments-api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set image name
+        id: vars
+        run: echo "image=${{ vars.ACR_LOGIN_SERVER }}/${IMAGE_REPO}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        run: docker build --build-arg APP_VERSION="${GITHUB_SHA}" -t "${{ steps.vars.outputs.image }}" app
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.vars.outputs.image }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Azure login
+        if: github.event_name != 'pull_request'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Push image to ACR
+        if: github.event_name != 'pull_request'
+        run: |
+          az acr login --name "${{ vars.ACR_NAME }}"
+          docker push "${{ steps.vars.outputs.image }}"
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: app-deploy
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AKS: ${{ vars.AKS_NAME }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Azure login
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Connect to AKS (Entra auth)
+        run: |
+          mkdir -p "$HOME/bin"
+          az aks install-cli --install-location "$HOME/bin/kubectl" --kubelogin-install-location "$HOME/bin/kubelogin"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/bin:$PATH"
+          az aks get-credentials -g "$RG" -n "$AKS" --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+          kubectl get nodes
+
+      - name: Deploy
+        run: |
+          sed -i "s|IMAGE_PLACEHOLDER|${IMAGE}|g" k8s/payments-api/deployment.yaml
+          kubectl apply -f k8s/payments-api/namespace.yaml
+          kubectl apply -f k8s/payments-api/
+          kubectl -n payments rollout status deploy/payments-api --timeout=180s
+
+      - name: Smoke test through the ingress
+        run: |
+          for i in $(seq 1 20); do
+            IP=$(kubectl -n payments get ingress payments-api -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$IP" ] && break
+            sleep 10
+          done
+          echo "Ingress IP: $IP"
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "http://$IP/"
