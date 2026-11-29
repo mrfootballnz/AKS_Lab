@@ -32,3 +32,8 @@ variable "tags" {
     owner   = "DS-Modernization"
   }
 }
+
+variable "admin_object_id" {
+  type        = string
+  description = "Object ID of the human admin who gets cluster access."
+}

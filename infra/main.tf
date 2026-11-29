@@ -106,6 +106,10 @@ resource "azurerm_kubernetes_cluster" "aks" {
     log_analytics_workspace_id = azurerm_log_analytics_workspace.law.id
   }
 
+  web_app_routing {
+    dns_zone_ids = [] # no custom DNS zone; we'll reach the app by IP
+  }
+
   tags = var.tags
 }
 
@@ -140,11 +144,36 @@ resource "azurerm_role_assignment" "kubelet_acr_pull" {
 resource "azurerm_role_assignment" "me_cluster_user" {
   scope                = azurerm_kubernetes_cluster.aks.id
   role_definition_name = "Azure Kubernetes Service Cluster User Role"
-  principal_id         = data.azurerm_client_config.current.object_id
+  principal_id         = var.admin_object_id
 }
 
 resource "azurerm_role_assignment" "me_cluster_admin" {
   scope                = azurerm_kubernetes_cluster.aks.id
   role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"
-  principal_id         = data.azurerm_client_config.current.object_id
+  principal_id         = var.admin_object_id
+}
+
+# ---------- GitHub Actions identity (created with az in Part 1) ----------
+data "azurerm_user_assigned_identity" "ci" {
+  name                = "id-github-ci"
+  resource_group_name = "rg-ds-md"
+}
+
+resource "azurerm_role_assignment" "ci_acr_push" {
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPush"
+  principal_id         = data.azurerm_user_assigned_identity.ci.principal_id
+}
+
+resource "azurerm_role_assignment" "ci_cluster_user" {
+  scope                = azurerm_kubernetes_cluster.aks.id
+  role_definition_name = "Azure Kubernetes Service Cluster User Role"
+  principal_id         = data.azurerm_user_assigned_identity.ci.principal_id
+}
+
+# Lab shortcut: cluster-admin lets the pipeline create namespaces. Week 3 narrows this.
+resource "azurerm_role_assignment" "ci_cluster_admin" {
+  scope                = azurerm_kubernetes_cluster.aks.id
+  role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"
+  principal_id         = data.azurerm_user_assigned_identity.ci.principal_id
 }
