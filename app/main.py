@@ -19,7 +19,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
         elif self.path == "/":
-            self._send(200, {"service": "payments-api", "version": VERSION, "pod": socket.gethostname()})
+            self._send(200, {"service": "selfservice-api", "version": VERSION, "pod": socket.gethostname()})
         else:
             self._send(404, {"error": "not found"})
 
