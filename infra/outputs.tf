@@ -17,3 +17,11 @@ output "acr_login_server" {
 output "oidc_issuer_url" {
   value = azurerm_kubernetes_cluster.aks.oidc_issuer_url
 }
+
+output "keyvault_name" {
+  value = azurerm_key_vault.kv.name
+}
+
+output "workload_client_id" {
+  value = azurerm_user_assigned_identity.workload.client_id
+}
