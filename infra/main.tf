@@ -106,6 +106,12 @@ resource "azurerm_kubernetes_cluster" "aks" {
     log_analytics_workspace_id = azurerm_log_analytics_workspace.law.id
   }
 
+  azure_policy_enabled = true # Gatekeeper for Part 5; enabled now so it has time to sync
+
+  key_vault_secrets_provider {
+    secret_rotation_enabled = true
+  }
+
   web_app_routing {
     dns_zone_ids = [] # no custom DNS zone; we'll reach the app by IP
   }
@@ -176,4 +182,47 @@ resource "azurerm_role_assignment" "ci_cluster_admin" {
   scope                = azurerm_kubernetes_cluster.aks.id
   role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"
   principal_id         = data.azurerm_user_assigned_identity.ci.principal_id
+}
+
+# ---------- Key Vault ----------
+resource "azurerm_key_vault" "kv" {
+  name                          = "kv-${var.prefix}-${random_string.suffix.result}"
+  location                      = azurerm_resource_group.rg.location
+  resource_group_name           = azurerm_resource_group.rg.name
+  tenant_id                     = data.azurerm_client_config.current.tenant_id
+  sku_name                      = "standard"
+  rbac_authorization_enabled    = true
+  purge_protection_enabled      = false # lab only; enable in production
+  soft_delete_retention_days    = 7
+  public_network_access_enabled = true # lab only; private endpoint is the stretch goal
+  tags                          = var.tags
+}
+
+# You can set secrets from your laptop (the secret value never enters Terraform state)
+resource "azurerm_role_assignment" "me_kv_officer" {
+  scope                = azurerm_key_vault.kv.id
+  role_definition_name = "Key Vault Secrets Officer"
+  principal_id         = var.admin_object_id
+}
+
+# ---------- Workload identity for the payments-api pods ----------
+resource "azurerm_user_assigned_identity" "workload" {
+  name                = "id-payments-api"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+  tags                = var.tags
+}
+
+resource "azurerm_role_assignment" "workload_kv_reader" {
+  scope                = azurerm_key_vault.kv.id
+  role_definition_name = "Key Vault Secrets User" # read secrets only
+  principal_id         = azurerm_user_assigned_identity.workload.principal_id
+}
+
+resource "azurerm_federated_identity_credential" "payments_api" {
+  name                      = "aks-payments-api"
+  user_assigned_identity_id = azurerm_user_assigned_identity.workload.id
+  audience                  = ["api://AzureADTokenExchange"]
+  issuer                    = azurerm_kubernetes_cluster.aks.oidc_issuer_url
+  subject                   = "system:serviceaccount:payments:payments-api"
 }
